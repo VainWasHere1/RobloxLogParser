@@ -476,5 +476,100 @@ class TestBypassAnalysis(unittest.TestCase):
         self.assertIn("RobloxPlayerBeta.exe", app.DEFAULT_TARGETS)
 
 
+LOG_NAME = "0.748.0.7481526_20261120T021825Z_Player_8D350_last.log"
+
+
+class TestLogTampering(unittest.TestCase):
+    """Editing or wiping the log files themselves, not the executables."""
+
+    def setUp(self):
+        self.info = {
+            "volume": "C:",
+            "journal_id": 0x1234,
+            "first_usn": 4096,
+            "next_usn": 999_999,
+            "max_size": 64 * 1024 * 1024,
+        }
+        self.old = datetime.now(timezone.utc) - timedelta(days=40)
+
+    def _record(self, name, reason):
+        return app.UsnRecord(
+            usn=1, timestamp=self.old, reason=reason, attributes=0x20,
+            name=name, file_ref=1, parent_ref=2,
+        )
+
+    def _titles(self, records, level="ALERT"):
+        findings = app.analyze_journal(self.info, records, [])
+        return " | ".join(f.title for f in findings if f.level == level)
+
+    def test_matcher_accepts_real_log_names_and_rejects_others(self):
+        for name in (
+            LOG_NAME,
+            "0.748.0.7481526_20261120T021825Z_Player_CE4BF_CrashHandler_last.log",
+            "0.749.0.7491426_20261207T232719Z_Studio_FBD69_last.log",
+        ):
+            self.assertTrue(app.is_roblox_log_name(name), name)
+        for name in (
+            "robloxplayerbeta.exe",
+            "notes.log",
+            "chrome_debug.log",
+            "0.748.0.7481526_Player_8D350_last.log",   # no timestamp
+        ):
+            self.assertFalse(app.is_roblox_log_name(name), name)
+
+    def test_a_log_renamed_to_txt_still_counts(self):
+        # Renaming it out of .log is recorded too, but the edits that follow
+        # should not become invisible.
+        self.assertTrue(
+            app.is_roblox_log_name("0.748.0.7481526_20261120T021825Z_Player_8D350_last.txt")
+        )
+
+    def test_truncating_a_log_is_an_alert(self):
+        self.assertIn("shortened", self._titles([self._record(LOG_NAME, 0x00000004)]))
+
+    def test_deleting_a_log_is_an_alert(self):
+        self.assertIn("deleted", self._titles([self._record(LOG_NAME, 0x00000200)]))
+
+    def test_overwrite_without_extend_is_an_alert(self):
+        self.assertIn("written over", self._titles([self._record(LOG_NAME, 0x00000001)]))
+
+    def test_roblox_appending_to_its_own_log_is_not_flagged(self):
+        # DATA_EXTEND, and the overwrite that comes with finishing a block.
+        records = [self._record(LOG_NAME, 0x00000002 | 0x00000001 | 0x80000000)]
+        findings = app.analyze_journal(self.info, records, [])
+        self.assertEqual(set(f.level for f in findings), {"OK"})
+        self.assertIn("appended to", " | ".join(f.title for f in findings))
+
+    def test_backdating_a_log_is_a_warning(self):
+        titles = self._titles([self._record(LOG_NAME, 0x00008000)], level="WARN")
+        self.assertIn("timestamps", titles)
+
+    def test_every_reason_is_covered_once_with_a_known_name(self):
+        """The whole JournalTrace flag set, not a chosen few."""
+        bits = [bit for bit, _level, _what, _why in app.LOG_REASON_VERDICTS]
+        self.assertEqual(len(bits), len(set(bits)))
+        self.assertEqual(set(bits), {bit for bit, _name in app.USN_REASONS})
+        for _bit, level, _what, _why in app.LOG_REASON_VERDICTS:
+            self.assertIn(level, ("ALERT", "WARN", "OK"))
+
+    def test_a_record_with_every_flag_set_reports_them_all(self):
+        every = 0
+        for bit, _name in app.USN_REASONS:
+            every |= bit
+        findings = app._log_findings([self._record(LOG_NAME, every)])
+        self.assertEqual(len(findings), len(app.LOG_REASON_VERDICTS))
+        levels = [f.level for f in findings]
+        self.assertEqual(levels, sorted(levels, key=["ALERT", "WARN", "OK"].index))
+
+    def test_the_scan_filter_keeps_log_records(self):
+        """The bug: the name filter only passed executables, so log edits
+        never reached the analysis at all."""
+        wanted = {name.lower() for name in app.DEFAULT_TARGETS}
+        keep = lambda name: name in wanted or app.is_roblox_log_name(name)
+        self.assertTrue(keep(LOG_NAME))
+        self.assertTrue(keep("robloxplayerbeta.exe"))
+        self.assertFalse(keep("chrome_debug.log"))
+
+
 if __name__ == "__main__":
     unittest.main()

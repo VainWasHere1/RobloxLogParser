@@ -1219,6 +1219,8 @@ def analyze_journal(info: dict, records: list[UsnRecord], targets: list[str]) ->
                 )
             )
 
+    findings.extend(_log_findings(records))
+
     if not findings:
         findings.append(
             Finding(
@@ -1228,6 +1230,86 @@ def analyze_journal(info: dict, records: list[UsnRecord], targets: list[str]) ->
                 "journal's history looks continuous.",
             )
         )
+    return findings
+
+
+# What every USN reason means for a file that Roblox only ever appends to.
+# JournalTrace lists all of them and classifies none; this keeps the full
+# list but carries a level with each, so the check can still say pass or
+# fail. (bit, level, what happened, what it means.)
+LOG_REASON_VERDICTS: tuple[tuple[int, str, str, str], ...] = (
+    (0x00000004, "ALERT", "were shortened",
+     "Roblox only ever appends to a log, so something cut data out of one."),
+    (0x00000200, "ALERT", "were deleted",
+     "Normal if old logs were cleared out, suspicious if it covers the session being checked."),
+    (0x00001000, "ALERT", "were renamed away",
+     "The log no longer answers to the name it was written under."),
+    (0x00000001, "ALERT", "were written over in place",
+     "An overwrite with no matching extend is a file being saved over, not Roblox writing to it."),
+    (0x00008000, "WARN", "had their timestamps or attributes changed",
+     "Backdating a log you have just edited looks exactly like this."),
+    (0x00000800, "WARN", "had their permissions changed",
+     "Denying write access is one way to stop a log recording what happens next."),
+    (0x00002000, "WARN", "had something renamed into their name",
+     "A file put in place of a log, or an editor saving through a temporary file."),
+    (0x00200000, "WARN", "gained or lost a named stream",
+     "Data parked in an alternate stream does not show in the file's own contents."),
+    (0x00000010, "WARN", "had an alternate stream overwritten", "Changes beside the file body."),
+    (0x00000020, "WARN", "had an alternate stream extended", "Changes beside the file body."),
+    (0x00000040, "WARN", "had an alternate stream shortened", "Changes beside the file body."),
+    (0x00100000, "WARN", "became reparse points",
+     "A junction or symlink in place of a log sends reads somewhere else entirely."),
+    (0x00010000, "WARN", "had a hard link added or removed",
+     "A second name for the same data, which survives the first being deleted."),
+    (0x00040000, "WARN", "had their encryption changed", "An encrypted log cannot be read back."),
+    (0x00000400, "WARN", "had their extended attributes changed", "Metadata beside the file body."),
+    (0x00080000, "WARN", "had their object id changed", "The file's tracking id was replaced."),
+    (0x00000002, "OK", "were appended to", "This is how Roblox writes a log."),
+    (0x00000100, "OK", "were created", "Every session creates its log."),
+    (0x00004000, "OK", "had their indexing attribute changed", "A search-indexing flag, not content."),
+    (0x00020000, "OK", "had their compression changed", "Windows compacting cold files."),
+    (0x00400000, "OK", "were changed inside a transaction", "Transactional NTFS bookkeeping."),
+    (0x00800000, "OK", "had their integrity setting changed", "ReFS-style integrity streams."),
+    (0x80000000, "OK", "were closed", "The handle was released - every write ends with one."),
+)
+
+_REASON_NAME = dict(USN_REASONS)
+
+
+def _log_findings(records: list[UsnRecord]) -> list[Finding]:
+    """One verdict per USN reason that actually appeared on a Roblox log."""
+    logs = [r for r in records if is_roblox_log_name(r.name)]
+    if not logs:
+        return []
+
+    def names(hits: list[UsnRecord]) -> str:
+        unique = sorted({r.name for r in hits})
+        return ", ".join(unique[:3]) + (f" and {len(unique) - 3} more" if len(unique) > 3 else "")
+
+    def when(hits: list[UsnRecord]) -> str:
+        stamps = [r.timestamp for r in hits if r.timestamp]
+        return f", most recently {fmt_time(max(stamps), with_date=True)}" if stamps else ""
+
+    findings: list[Finding] = []
+    for bit, level, happened, meaning in LOG_REASON_VERDICTS:
+        hits = [r for r in logs if r.reason & bit]
+        if not hits:
+            continue
+        # An overwrite alongside an extend is Roblox finishing a partial
+        # block. Only a bare overwrite is a rewrite, so the level turns on
+        # that rather than on the flag being present at all.
+        if bit == 0x00000001 and all(r.reason & 0x00000002 for r in hits):
+            level = "OK"
+            meaning = "Each one came with an extend, so this is Roblox finishing a partial block."
+        findings.append(
+            Finding(
+                level,
+                f"Session logs {happened} ({_REASON_NAME[bit]})",
+                f"{len(hits)} record(s) on {names(hits)}{when(hits)}. {meaning}",
+            )
+        )
+    rank = {"ALERT": 0, "WARN": 1, "OK": 2}
+    findings.sort(key=lambda f: rank[f.level])
     return findings
 
 
@@ -1242,6 +1324,17 @@ DEFAULT_TARGETS = (
 )
 
 _RE_EXE = re.compile(r"([A-Za-z0-9_.+\-]+\.exe)", re.IGNORECASE)
+
+# A Roblox log file name: version, UTC stamp, then the process and its id -
+# e.g. 0.748.0.7481526_20261120T021825Z_Player_8D350_last.log. Distinctive
+# enough that nothing else on the volume collides with it, which matters
+# because the journal reports names without their folder.
+_RE_LOGFILE = re.compile(r"^\d+(?:\.\d+)+_\d{8}t\d{6}z_.+\.(?:log|txt)$")
+
+
+def is_roblox_log_name(name: str) -> bool:
+    """Is that file name (lowercased) one of Roblox's own session logs?"""
+    return bool(_RE_LOGFILE.match(name.lower()))
 
 
 def executables_in(session: Session | None) -> list[str]:
@@ -1301,8 +1394,6 @@ LEVEL_FG = {
 R_SM = 5
 R_MD = 7
 R_LG = 10
-
-EXE_ALL = "all Roblox executables"
 
 LEVEL_FILTERS = (
     ("Everything", "TRACE"),
@@ -2063,11 +2154,39 @@ class ScrollArea(ttk.Frame):
         self.canvas.bind(
             "<Configure>", lambda e: self.canvas.itemconfigure(self._window, width=e.width)
         )
-        for widget in (self.canvas, self.inner):
-            widget.bind("<MouseWheel>", self._wheel)
+        # Windows hands <MouseWheel> to the focused widget, not the one under
+        # the pointer, and the cards cover the canvas anyway - so a binding on
+        # the canvas alone never fires. One all-binding, dispatched by what
+        # the pointer is over, covers every card and label and survives the
+        # overview being rebuilt.
+        self.bind_all("<MouseWheel>", self._wheel, add="+")
 
-    def _wheel(self, event) -> None:
+    def _wheel(self, event) -> str | None:
+        # The event belongs to whichever window has focus, so the window it
+        # arrived at has to be this one - otherwise a wheel inside the Bypass
+        # Check window would scroll the overview behind it.
+        on = getattr(event, "widget", None)
+        if not isinstance(on, tk.Misc) or on.winfo_toplevel() is not self.winfo_toplevel():
+            return None
+        if not self._over_area(event.x_root, event.y_root):
+            return None  # let the trees keep their own wheel
         self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
+        return "break"
+
+    def _over_area(self, x_root: int, y_root: int) -> bool:
+        """Is that screen point inside this area's rectangle?
+
+        The cards cover the canvas, so asking which widget is under the
+        pointer would mean winfo_containing - and on Windows that is a real
+        screen hit-test, answering None whenever another program's window
+        covers the point. The rectangle is the same answer without the
+        stacking, because the whole area scrolls as one.
+        """
+        left, top = self.canvas.winfo_rootx(), self.canvas.winfo_rooty()
+        return (
+            left <= x_root < left + self.canvas.winfo_width()
+            and top <= y_root < top + self.canvas.winfo_height()
+        )
 
     def clear(self) -> None:
         for child in self.inner.winfo_children():
@@ -2127,7 +2246,9 @@ class LogViewer(tk.Tk):
         self._build_style()
         self._build_widgets()
         self._bind_keys()
-        self.refresh_sessions(select_newest=True)
+        # Only list the sessions. Opening the newest one unasked parses a log
+        # nobody chose, and the one you want is rarely the last one written.
+        self.refresh_sessions()
         # Nothing above draws anything. The window is painted for the first
         # time when the main loop runs it, by which point every widget is in
         # its final place: paint midway through building and the toolbar is
@@ -2391,50 +2512,26 @@ class LogViewer(tk.Tk):
         self.admin_label.pack(side="right")
 
     def _menu(self, label: str) -> DarkMenu:
-        """A dark dropdown, hung off a title in the custom menu strip.
+        """A section of the one dropdown behind the menu button.
 
         Windows draws a real window menubar itself and ignores the colours Tk
-        passes, which puts a white strip across the top of a dark window. The
-        strip below is ordinary widgets, so it matches the theme - and so are
-        the dropdowns, because Windows frames a real menu in near-white.
+        passes, which puts a white strip across the top of a dark window. So
+        the menu is ordinary widgets, coloured by hand - and there is one of
+        it, opened from a button in the filter row, rather than a strip of
+        five titles taking a row of its own. Every section shares the one
+        popup; the name is kept as a key so callers and the self-test can
+        still ask for "View" or "Filter".
         """
-        menu = DarkMenu(self, ui_font=self.ui_font)
-        title = tk.Label(
-            self.menustrip,
-            text=label,
-            background=BG_ALT,
-            foreground=MUTED,
-            padx=11,
-            pady=5,
-            font=(self.ui_font, 9),
-        )
-        title.pack(side="left")
-
-        def post(_event=None) -> None:
-            for other in self._menu_titles:
-                other.configure(foreground=MUTED, background=BG_ALT)
-            title.configure(foreground=FG, background=PANEL_ALT)
-            # The popup no longer runs its own event loop, so the title is put
-            # back when the menu closes rather than on the next line.
-            menu.tk_popup(
-                title.winfo_rootx(),
-                title.winfo_rooty() + title.winfo_height(),
-                on_close=lambda: title.configure(foreground=MUTED, background=BG_ALT),
-            )
-
-        title.bind("<Button-1>", post)
-        title.bind("<Enter>", lambda _e: title.configure(foreground=FG, background=PANEL_ALT))
-        title.bind("<Leave>", lambda _e: title.configure(foreground=MUTED, background=BG_ALT))
-        self._menu_titles.append(title)
-        self._menus[label] = menu
-        return menu
+        if self.mainmenu._items:
+            self.mainmenu.add_separator()
+        self._menus[label] = self.mainmenu
+        return self.mainmenu
 
     def _build_toolbar(self) -> None:
-        # A menu strip built from widgets, not a Windows menubar.
-        self._menu_titles: list[tk.Label] = []
+        # One dropdown built from widgets, not a Windows menubar.
         self._menus: dict[str, DarkMenu] = {}
-        self.menustrip = tk.Frame(self, background=BG_ALT)
-        self.menustrip.pack(fill="x", side="top")
+        # self.menu is the log tree's right-click menu; this is the window's.
+        self.mainmenu = DarkMenu(self, ui_font=self.ui_font)
 
         self.follow_var = tk.BooleanVar(value=False)
         self.noise_var = tk.BooleanVar(value=False)
@@ -2494,28 +2591,30 @@ class LogViewer(tk.Tk):
         info = self._menu("Information")
         info.add_command(label="About", command=self._show_about)
 
-        # The headline action gets a row to itself, against the right edge of
-        # the window. It is the one control up here that is not a filter, and a
-        # row of its own keeps it clear of them however wide the window gets.
+        # One row of chrome: the menu button, the filters, and the headline
+        # action against the right edge.
         #
-        # It is pinned with place() rather than by packing it against the
-        # edge. Tk lays this chrome out once at its natural width and again
-        # when the window stretches, and a widget packed to the right is drawn
-        # at both positions - the first one leaving a copy of itself over the
-        # search box that no repaint, restack or resize shifts. A placed
-        # widget does not do that, and neither does a left-aligned one, so
-        # everything below is one or the other.
-        action = tk.Frame(self, background=BG_ALT, height=52)
-        action.pack(fill="x")
-        action.pack_propagate(False)
+        # The action is pinned with place() rather than by packing it against
+        # the edge. Tk lays this chrome out once at its natural width and
+        # again when the window stretches, and a widget packed to the right is
+        # drawn at both positions - the first one leaving a copy of itself
+        # over the search box that no repaint, restack or resize shifts. A
+        # placed widget does not do that, and neither does a left-aligned one,
+        # so everything else here is left-aligned.
+        filters = ttk.Frame(self, padding=(12, 8, 12, 10), style="Toolbar.TFrame")
+        filters.pack(fill="x")
+
+        self.menu_button = RoundButton(
+            filters, "☰", self._post_menu, ui_font=self.ui_font,
+            kind="quiet", background=BG_ALT, padx=11,
+        )
+        self.menu_button.pack(side="left", padx=(0, 12))
+
         self.bypass_button = RoundButton(
-            action, "Bypass Check", self._bypass_button_pressed,
+            filters, "Bypass Check", self._bypass_button_pressed,
             ui_font=self.ui_font, background=BG_ALT,
         )
-        self.bypass_button.place(relx=1.0, rely=0.5, x=-14, anchor="e")
-
-        filters = ttk.Frame(self, padding=(12, 0, 12, 10), style="Toolbar.TFrame")
-        filters.pack(fill="x")
+        self.bypass_button.place(relx=1.0, rely=0.5, anchor="e")
 
         ttk.Label(filters, text="Search", style="Toolbar.TLabel").pack(side="left", padx=(2, 6))
         self.search_var = tk.StringVar()
@@ -2528,13 +2627,12 @@ class LogViewer(tk.Tk):
 
         # The executable picker, in the spirit of JournalTrace's "previous
         # journals" dropdown. It drives the Bypass Check window.
-        ttk.Label(filters, text="Executable", style="Toolbar.TLabel").pack(side="left", padx=(16, 6))
-        self.exe_var = tk.StringVar(value=EXE_ALL)
-        self.exe_box = RoundSelect(
-            filters, self.exe_var, [EXE_ALL], ui_font=self.ui_font, width=24,
-            background=BG_ALT, command=self._exe_chosen,
+    def _post_menu(self) -> None:
+        """Drop the one menu under its button."""
+        self.mainmenu.tk_popup(
+            self.menu_button.winfo_rootx(),
+            self.menu_button.winfo_rooty() + self.menu_button.winfo_height() + 4,
         )
-        self.exe_box.pack(side="left")
 
     def _build_sessions_panel(self, parent: ttk.PanedWindow) -> None:
         panel = RoundPanel(parent, fill=BG_ALT, inset=10, width=286, height=520)
@@ -2673,20 +2771,24 @@ class LogViewer(tk.Tk):
         head = ttk.Frame(win, padding=(10, 8, 10, 6), style="Toolbar.TFrame")
         head.pack(fill="x")
 
-        ttk.Label(head, text="Volume", style="Toolbar.TLabel").pack(side="left", padx=(0, 6))
         volumes = ntfs_volumes() or ["C:"]
         if not hasattr(self, "volume_var"):
             self.volume_var = tk.StringVar(value=volumes[0])
-        self.volume_box = RoundSelect(
-            head, self.volume_var, volumes, ui_font=self.ui_font, width=4, background=BG_ALT
-        )
-        self.volume_box.pack(side="left")
+        # One NTFS volume is the common case, and then the picker is a control
+        # with nothing to decide - the one volume is named in the facts line
+        # under the banner either way.
+        if len(volumes) > 1:
+            ttk.Label(head, text="Volume", style="Toolbar.TLabel").pack(side="left", padx=(0, 6))
+            self.volume_box = RoundSelect(
+                head, self.volume_var, volumes, ui_font=self.ui_font, width=4, background=BG_ALT
+            )
+            self.volume_box.pack(side="left", padx=(0, 12))
 
         self.scan_button = RoundButton(
             head, "Run check", self._run_bypass_check, ui_font=self.ui_font,
             background=BG_ALT, padx=14, pady=6,
         )
-        self.scan_button.pack(side="left", padx=(12, 0))
+        self.scan_button.pack(side="left")
         self.stop_button = RoundButton(
             head, "Stop", self._stop_bypass_check, ui_font=self.ui_font, kind="quiet",
             background=BG_ALT, padx=14, pady=6,
@@ -2795,7 +2897,7 @@ class LogViewer(tk.Tk):
         tree = self.result_tree
         tree.delete(*tree.get_children())
         self.bypass_facts.configure(
-            text="Reads the NTFS USN journal for the chosen executable."
+            text="Reads the NTFS USN journal for the Roblox executables and log files."
         )
         if os.name != "nt":
             self._set_banner("UNAVAILABLE", FAINT)
@@ -2824,29 +2926,13 @@ class LogViewer(tk.Tk):
         return win is not None and win.winfo_exists()
 
     def _exe_targets(self) -> list[str]:
-        """Which executables the check should report on."""
-        chosen = self.exe_var.get()
-        if chosen and chosen != EXE_ALL:
-            return [chosen]
+        """Which executables the check reports on: the defaults, plus any the
+        loaded log names itself."""
         names = list(DEFAULT_TARGETS)
         for name in executables_in(self.session):
             if name not in names:
                 names.append(name)
         return names
-
-    def _refresh_exe_choices(self) -> None:
-        """Rebuild the executable dropdown from the loaded session."""
-        names = list(DEFAULT_TARGETS)
-        for name in executables_in(self.session):
-            if name not in names:
-                names.append(name)
-        current = self.exe_var.get()
-        self.exe_box.configure(values=[EXE_ALL, *names])
-        if current not in names and current != EXE_ALL:
-            self.exe_var.set(EXE_ALL)
-
-    def _exe_chosen(self) -> None:
-        self._set_status(f"Bypass Check target: {self.exe_var.get()}")
 
     # -- the scan -------------------------------------------------------
     def _run_bypass_check(self) -> None:
@@ -2878,6 +2964,9 @@ class LogViewer(tk.Tk):
 
         targets = self._exe_targets()
         wanted = {name.lower() for name in targets}
+        # The logs are always checked, whichever executable is picked: wiping
+        # a session log is the cheapest way to hide what the log would say.
+        keep = lambda name: name in wanted or is_roblox_log_name(name)
         volume = self.volume_var.get()
 
         self._stop_flag = False
@@ -2891,7 +2980,7 @@ class LogViewer(tk.Tk):
                 info = query_journal(volume)
                 records = read_journal(
                     volume,
-                    name_filter=lambda name: name in wanted,
+                    name_filter=keep,
                     progress=lambda scanned, done: self._scan_queue.append(("progress", scanned, done)),
                     should_stop=lambda: self._stop_flag,
                 )
@@ -2986,7 +3075,7 @@ class LogViewer(tk.Tk):
             f"journal {info['journal_id']:#x}",
             f"usn {info['first_usn']:,}-{info['next_usn']:,}",
             f"size {fmt_bytes(info['max_size'])}",
-            f"{len(records):,} record(s) for {len(targets)} executable(s)",
+            f"{len(records):,} record(s) for {len(targets)} executable(s) + the log folder",
         ]
         if stamps:
             facts.append(
@@ -3018,8 +3107,9 @@ class LogViewer(tk.Tk):
                 values=(
                     "journal mentions these files",
                     "PASSED",
-                    "No journal records mention these executables. That is normal if they "
-                    "were installed before the journal's history begins.",
+                    "No journal records mention these executables or any Roblox log. That "
+                    "is normal if they were installed, and the logs written, before the "
+                    "journal's history begins.",
                 ),
                 tags=("pass",),
             )
@@ -3098,7 +3188,7 @@ class LogViewer(tk.Tk):
         self.bind("<Escape>", lambda _e: self.search_var.set(""))
 
     # -- session list ---------------------------------------------------
-    def refresh_sessions(self, select_newest: bool = False) -> None:
+    def refresh_sessions(self) -> None:
         keep = self._selected_path()
         self.files = find_logs(self.directory, include_crash_handler=True)
         self.session_tree.delete(*self.session_tree.get_children())
@@ -3135,11 +3225,13 @@ class LogViewer(tk.Tk):
             )
 
         target = keep if (keep and keep in {str(p) for p in self.files}) else None
-        if select_newest or target is None:
-            # Prefer the newest real gameplay log; crash-handler logs hold only
-            # the crash plumbing and make a poor landing page.
-            players = [p for p in self.files if "crashhandler" not in p.name.lower()]
-            target = str((players or self.files)[0])
+        if target is None:
+            # Nothing chosen yet, or what was chosen is gone: an empty pane,
+            # not a card telling you to choose.
+            self.overview.clear()
+            self._wrap_labels = []
+            self._set_status(f"{len(self.files)} session(s)")
+            return
         self.session_tree.selection_set(target)
         self.session_tree.see(target)
 
@@ -3183,7 +3275,6 @@ class LogViewer(tk.Tk):
 
 
         self._render_overview(session)
-        self._refresh_exe_choices()
         self._apply_filters(keep_view=keep_view)
         self.title(f"{APP_NAME} - {path.name}")
 
@@ -3698,7 +3789,7 @@ class LogViewer(tk.Tk):
         if not chosen:
             return
         self.directory = Path(chosen)
-        self.refresh_sessions(select_newest=True)
+        self.refresh_sessions()
 
     # -- live follow ----------------------------------------------------
     def _follow_toggled(self) -> None:
@@ -3805,6 +3896,14 @@ def _selftest(app: LogViewer) -> None:
         report.append(message)
 
     def run() -> None:
+        # Nothing opens a session on its own now, so the test picks one - the
+        # newest real gameplay log, the way follow mode does. The tree reports
+        # the selection through a virtual event, so the queue has to be pumped
+        # before the session is there to look at.
+        players = [p for p in app.files if "crashhandler" not in p.name.lower()]
+        if app.files:
+            app.session_tree.selection_set(str((players or app.files)[0]))
+        app.update()
         sessions = app.session_tree.get_children()
         step_done(f"sessions listed: {len(sessions)}")
         if sessions and app.session is not None:
@@ -3846,10 +3945,37 @@ def _selftest(app: LogViewer) -> None:
             step_done(f"cards with a drawn panel: {sum(shapes)}/{len(shapes)}")
             chips = [c for c in cards if isinstance(c, tk.Frame) and not isinstance(c, Card)]
             step_done(f"non-card blocks (title, chips, spacer): {len(chips)}")
+            # The wheel is dispatched by pointer position, so aim at a card.
+            app.notebook.select(0)
+            app.update_idletasks()
+            # A short log fills less than the window, so stretch the scroll
+            # region and start mid-way to give the wheel somewhere to go. No
+            # update_idletasks until it has been read: the card stack's own
+            # <Configure> puts the real region back.
+            app.overview.canvas.configure(scrollregion=(0, 0, 0, 4000))
+            app.overview.canvas.yview_moveto(0.5)
+            # Aim inside the viewport, where a card - not the bare canvas - is
+            # what the pointer is actually over.
+            wheel = type("E", (), {
+                "delta": -120,
+                "widget": app.log_tree,  # focus is elsewhere in the same window
+                "x_root": app.overview.canvas.winfo_rootx() + 40,
+                "y_root": app.overview.canvas.winfo_rooty() + 40,
+            })()
+            hit = app.overview._over_area(wheel.x_root, wheel.y_root)
+            before = app.overview.canvas.yview()[0]
+            app.overview._wheel(wheel)
+            after = app.overview.canvas.yview()[0]
+            step_done(
+                f"overview wheel over a card: hit={hit}, {before:.3f} -> {after:.3f} "
+                f"(moved: {after > before})"
+            )
+            app.update_idletasks()
+            app.notebook.select(1)
             app.noise_var.set(True)
             app._apply_filters()
             step_done(f"with noise: {len(app.visible)} lines")
-            step_done(f"menus: {[t.cget('text') for t in app._menu_titles]}")
+            step_done(f"menu sections: {list(app._menus)}")
             # Exercise the menu wiring without posting anything: entries that
             # open a dialog would block, so only the safe ones are invoked.
             def entry_index(menu_name: str, label: str) -> int:
@@ -3860,8 +3986,7 @@ def _selftest(app: LogViewer) -> None:
                         return i
                 raise KeyError(f"{menu_name} has no entry {label!r}")
 
-            total = sum(m.index("end") + 1 for m in app._menus.values())
-            step_done(f"menu entries: {total} across {len(app._menus)}")
+            step_done(f"menu entries: {app.mainmenu.index('end') + 1} in one dropdown")
             app._menus["View"].invoke(entry_index("View", "Log"))
             step_done(f"View > Log selected tab {app.notebook.index(app.notebook.select())}")
             app._menus["View"].invoke(entry_index("View", "Bypass Check"))
@@ -3872,14 +3997,15 @@ def _selftest(app: LogViewer) -> None:
             blanked = len(app.visible)
             app._menus["Filter"].invoke(entry_index("Filter", "Clear filters"))
             step_done(f"Filter > Clear filters: {blanked} lines -> {len(app.visible)}")
-            bound = all("<Button-1>" in t.bind() for t in app._menu_titles)
-            step_done(f"every menu title opens on click: {bound}")
+            app._post_menu()
+            app.update_idletasks()
+            step_done(f"menu button opens the dropdown: {app.mainmenu.winfo_viewable()}")
+            app.mainmenu.unpost()
             tabs = [app.notebook.tab(t, "text") for t in app.notebook.tabs()]
             step_done(f"tabs: {', '.join(tabs)}")
             cols = [app.log_tree.heading(c, "text") for c in app.log_tree.cget("columns")]
             step_done(f"log columns: {cols}")
-            exes = list(app.exe_box.cget("values"))
-            step_done(f"executables offered: {len(exes)} (e.g. {exes[1] if len(exes) > 1 else '-'})")
+            step_done(f"volume picker shown: {hasattr(app, 'volume_box')} for {ntfs_volumes()}")
             step_done(f"bypass targets: {len(app._exe_targets())}")
             app._open_bypass_window()
             app.update_idletasks()
@@ -3907,7 +4033,6 @@ def _selftest(app: LogViewer) -> None:
             step_done(
                 f"rounded panels: {count_panels(app)}, "
                 f"search field rounded: {isinstance(app.search_field, RoundField)}, "
-                f"exe picker rounded: {isinstance(app.exe_box, RoundSelect)}, "
                 f"buttons rounded: {isinstance(app.bypass_button, RoundButton)}"
             )
             app.notebook.select(1)
