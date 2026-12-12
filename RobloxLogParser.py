@@ -1497,7 +1497,13 @@ class RoundButton(tk.Canvas):
 
 
 class RoundField(tk.Frame):
-    """A rounded text input: the shape drawn, a borderless Entry sitting in it."""
+    """A rounded text input: the shape drawn, a borderless Entry sitting in it.
+
+    There is no border at rest. The box is a shade lighter than the strip it
+    sits in, which is what marks it out as something to click, and the accent
+    ring is kept for hover and focus so it means "this one is live" rather
+    than outlining every box all the time.
+    """
 
     def __init__(
         self,
@@ -1508,14 +1514,18 @@ class RoundField(tk.Frame):
         width: int = 32,
         background: str = BG_ALT,
         radius: int = R_MD,
-        fill: str = SUNK,
-        outline: str = LINE,
+        fill: str = PANEL_ALT,
+        outline: str = "",
+        ring: str = ACCENT,
         padx: int = 10,
         pady: int = 7,
         size: int = 10,
     ):
         super().__init__(parent, background=background)
         self._outline = outline
+        self._ring = ring
+        self._hover = False
+        self._focused = False
         font = tkfont.Font(family=ui_font, size=size)
         box = font.measure("0") * width + 2 * padx
         height = font.metrics("linespace") + 2 * pady
@@ -1537,6 +1547,26 @@ class RoundField(tk.Frame):
             width=box - 2 * padx, height=height - 2 * pady + 4,
         )
 
+        self.entry.bind("<FocusIn>", lambda _e: self._set_focus(True))
+        self.entry.bind("<FocusOut>", lambda _e: self._set_focus(False))
+        # Tk sends Leave to the frame when the pointer crosses into the entry
+        # sitting in it, so every piece is bound and the last event wins.
+        for widget in (self, self.canvas, self.entry):
+            widget.bind("<Enter>", lambda _e: self._set_hover(True), add="+")
+            widget.bind("<Leave>", lambda _e: self._set_hover(False), add="+")
+
+    def _set_hover(self, hover: bool) -> None:
+        self._hover = hover
+        self._paint()
+
+    def _set_focus(self, focused: bool) -> None:
+        self._focused = focused
+        self._paint()
+
+    def _paint(self) -> None:
+        live = self._focused or self._hover
+        self.canvas.itemconfigure(self._shape, outline=self._ring if live else self._outline)
+
     def focus_set(self) -> None:  # Ctrl+F should land in the entry, not the frame
         self.entry.focus_set()
 
@@ -1547,6 +1577,9 @@ class RoundSelect(tk.Canvas):
     ttk's combobox keeps square corners and a system-coloured listbox; a
     tk.Menu does take the theme's colours, so the control is drawn here and
     the choices come from one.
+
+    Borderless at rest like RoundField, a shade lighter than the strip, with
+    the accent ring on hover.
     """
 
     def __init__(
@@ -1559,8 +1592,9 @@ class RoundSelect(tk.Canvas):
         width: int = 24,
         background: str = BG_ALT,
         radius: int = R_MD,
-        fill: str = SUNK,
-        outline: str = LINE,
+        fill: str = PANEL_ALT,
+        outline: str = "",
+        ring: str = ACCENT,
         command=None,
         size: int = 10,
     ):
@@ -1577,6 +1611,7 @@ class RoundSelect(tk.Canvas):
         self._radius = radius
         self._fill = fill
         self._outline = outline
+        self._ring = ring
         self._hover = False
         self._enabled = True
         self._menu = tk.Menu(
@@ -1612,7 +1647,7 @@ class RoundSelect(tk.Canvas):
         if not self._enabled:
             text_colour = FAINT
         elif self._hover:
-            outline, text_colour = LINE_STRONG, FG
+            outline, text_colour = self._ring, FG
         else:
             text_colour = FG
         shape = round_rect(
@@ -2184,12 +2219,11 @@ class LogViewer(tk.Tk):
         info = self._menu("Information")
         info.add_command(label="About", command=self._show_about)
 
-        # The headline action gets a row to itself, centred in the window.
-        # It is the one control up here that is not a filter, and a row of its
-        # own keeps it centred on the window rather than on whatever is left
-        # over between the filters.
+        # The headline action gets a row to itself, against the right edge of
+        # the window. It is the one control up here that is not a filter, and a
+        # row of its own keeps it clear of them however wide the window gets.
         #
-        # It is centred with place() rather than by packing it against an
+        # It is pinned with place() rather than by packing it against the
         # edge. Tk lays this chrome out once at its natural width and again
         # when the window stretches, and a widget packed to the right is drawn
         # at both positions - the first one leaving a copy of itself over the
@@ -2203,7 +2237,7 @@ class LogViewer(tk.Tk):
             action, "Bypass Check", self._bypass_button_pressed,
             ui_font=self.ui_font, background=BG_ALT,
         )
-        self.bypass_button.place(relx=0.5, rely=0.5, anchor="center")
+        self.bypass_button.place(relx=1.0, rely=0.5, x=-14, anchor="e")
 
         filters = ttk.Frame(self, padding=(12, 0, 12, 10), style="Toolbar.TFrame")
         filters.pack(fill="x")
