@@ -1571,12 +1571,258 @@ class RoundField(tk.Frame):
         self.entry.focus_set()
 
 
+class DarkMenu(tk.Toplevel):
+    """A dropdown built out of widgets, because Windows frames the real one.
+
+    Tk's menus here are native menus with owner-drawn entries: the colours
+    passed to tk.Menu reach the entries, which is why the list is dark, but
+    the frame around the popup is drawn by Windows in its own near-white and
+    takes no option Tk can pass. So the menu is built the way the rest of this
+    chrome is - ordinary widgets, coloured by hand - and the border is ours.
+
+    It answers to the slice of tk.Menu the app and its self-test use:
+    add_command, add_checkbutton, add_radiobutton, add_separator, delete,
+    index, type, entrycget, invoke and tk_popup. tk_popup returns at once
+    rather than running its own event loop, so it takes an on_close callback
+    for whatever the opener wants to undo afterwards.
+    """
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        ui_font: str,
+        size: int = 9,
+        background: str = PANEL,
+        border: str = LINE,
+        highlight: str = SELECT,
+        pad_x: int = 12,
+        pad_y: int = 5,
+    ):
+        super().__init__(master, background=border)
+        self.withdraw()
+        self.overrideredirect(True)
+        self._font = tkfont.Font(family=ui_font, size=size)
+        self._background = background
+        self._highlight = highlight
+        self._pad_x = pad_x
+        self._pad_y = pad_y
+        self._items: list[dict] = []
+        self._rows: list[tuple[int, tk.Frame, list[tk.Widget]]] = []
+        self._active = -1
+        self._on_close = None
+        self._min_width = 0
+        # The one pixel of the toplevel left showing around the body is the
+        # border, which is the whole reason this is not a tk.Menu.
+        self.body = tk.Frame(self, background=background)
+        self.body.pack(fill="both", expand=True, padx=1, pady=1)
+        self.bind("<Escape>", lambda _e: self.unpost())
+        self.bind("<Button-1>", self._clicked)
+        self.bind("<Down>", lambda _e: self._step(1))
+        self.bind("<Up>", lambda _e: self._step(-1))
+        self.bind("<Return>", lambda _e: self._fire_active())
+
+    # -- building -------------------------------------------------------
+    def add_command(self, *, label: str = "", accelerator: str | None = None,
+                    command=None, **_ignored) -> None:
+        self._items.append(
+            {"kind": "command", "label": label, "accelerator": accelerator, "command": command}
+        )
+
+    def add_checkbutton(self, *, label: str = "", variable=None, command=None,
+                        accelerator: str | None = None, **_ignored) -> None:
+        self._items.append(
+            {"kind": "checkbutton", "label": label, "accelerator": accelerator,
+             "command": command, "variable": variable}
+        )
+
+    def add_radiobutton(self, *, label: str = "", value=None, variable=None,
+                        command=None, accelerator: str | None = None, **_ignored) -> None:
+        self._items.append(
+            {"kind": "radiobutton", "label": label, "accelerator": accelerator,
+             "command": command, "variable": variable,
+             "value": label if value is None else value}
+        )
+
+    def add_separator(self, **_ignored) -> None:
+        self._items.append({"kind": "separator", "label": None, "accelerator": None})
+
+    def delete(self, first, last=None) -> None:
+        start = self._resolve(first)
+        stop = start if last is None else self._resolve(last)
+        if start is None or stop is None:
+            return
+        del self._items[start:stop + 1]
+
+    def set_min_width(self, width: int) -> None:
+        """Keep the popup at least as wide as the control that drops it."""
+        self._min_width = max(0, int(width))
+
+    # -- the tk.Menu questions the app asks -----------------------------
+    def _resolve(self, position) -> int | None:
+        if position in ("end", "last"):
+            return len(self._items) - 1 if self._items else None
+        if position == "none":
+            return None
+        return int(position)
+
+    def index(self, position="end") -> int | None:
+        return self._resolve(position)
+
+    def type(self, index) -> str:
+        return self._items[self._resolve(index)]["kind"]
+
+    def entrycget(self, index, option: str):
+        item = self._items[self._resolve(index)]
+        return item.get(option.lstrip("-"))
+
+    def invoke(self, index) -> None:
+        item = self._items[self._resolve(index)]
+        kind = item["kind"]
+        if kind == "separator":
+            return
+        variable = item.get("variable")
+        if kind == "checkbutton" and variable is not None:
+            variable.set(not variable.get())
+        elif kind == "radiobutton" and variable is not None:
+            variable.set(item["value"])
+        if item.get("command") is not None:
+            item["command"]()
+
+    # -- drawing --------------------------------------------------------
+    def _mark(self, item: dict) -> str:
+        variable = item.get("variable")
+        if variable is None:
+            return ""
+        if item["kind"] == "checkbutton":
+            return "\u2713" if variable.get() else ""
+        return "\u2022" if variable.get() == item["value"] else ""
+
+    def _build(self) -> None:
+        for child in self.body.winfo_children():
+            child.destroy()
+        self._rows = []
+        self._active = -1
+        for position, item in enumerate(self._items):
+            if item["kind"] == "separator":
+                tk.Frame(self.body, background=LINE, height=1).pack(fill="x", pady=4)
+                continue
+            row = tk.Frame(self.body, background=self._background)
+            row.pack(fill="x")
+            parts: list[tk.Widget] = [row]
+            mark = tk.Label(
+                row, text=self._mark(item), width=2, anchor="w", background=self._background,
+                foreground=ACCENT, font=self._font,
+            )
+            mark.pack(side="left", padx=(self._pad_x - 4, 0), pady=self._pad_y)
+            label = tk.Label(
+                row, text=item["label"], anchor="w", background=self._background,
+                foreground=FG, font=self._font,
+            )
+            label.pack(side="left")
+            parts += [mark, label]
+            accelerator = item.get("accelerator")
+            if accelerator:
+                hint = tk.Label(
+                    row, text=accelerator, anchor="e", background=self._background,
+                    foreground=FAINT, font=self._font,
+                )
+                hint.pack(side="right", padx=(28, self._pad_x))
+                parts.append(hint)
+            else:
+                spacer = tk.Frame(row, background=self._background, width=self._pad_x)
+                spacer.pack(side="right")
+                parts.append(spacer)
+            index = len(self._rows)
+            for part in parts:
+                part.bind("<Enter>", lambda _e, i=index: self._raise_row(i))
+                part.bind("<Button-1>", lambda _e, i=index: self._fire(i))
+            row.bind("<Leave>", lambda _e, i=index: self._lower_row(i))
+            self._rows.append((position, row, parts))
+
+    def _paint_row(self, index: int, colour: str) -> None:
+        if not 0 <= index < len(self._rows):
+            return
+        _position, _row, parts = self._rows[index]
+        for part in parts:
+            part.configure(background=colour)
+
+    def _raise_row(self, index: int) -> None:
+        if self._active != index:
+            self._paint_row(self._active, self._background)
+        self._active = index
+        self._paint_row(index, self._highlight)
+
+    def _lower_row(self, index: int) -> None:
+        self._paint_row(index, self._background)
+        if self._active == index:
+            self._active = -1
+
+    def _step(self, delta: int) -> None:
+        if not self._rows:
+            return
+        index = (self._active + delta) % len(self._rows)
+        self._raise_row(index)
+
+    # -- posting --------------------------------------------------------
+    def tk_popup(self, x: int, y: int, entry=None, *, on_close=None) -> None:
+        self._on_close = on_close
+        self._build()
+        self.update_idletasks()
+        width = max(self.body.winfo_reqwidth() + 2, self._min_width)
+        height = self.body.winfo_reqheight() + 2
+        x = max(0, min(int(x), self.winfo_screenwidth() - width - 2))
+        y = int(y)
+        if y + height > self.winfo_screenheight():
+            y = max(0, y - height)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        try:
+            self.grab_set_global()
+        except tk.TclError:
+            self.grab_set()  # a global grab can be refused; a local one still closes
+        # focus_set is not enough: Windows does not hand focus to a window
+        # without a frame, and without focus the key bindings never fire.
+        self.focus_force()
+
+    def unpost(self) -> None:
+        if not self.winfo_ismapped():
+            return
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.withdraw()
+        callback, self._on_close = self._on_close, None
+        if callback is not None:
+            callback()
+
+    def _clicked(self, event) -> None:
+        # With the grab held, a click anywhere else in the system lands here
+        # rather than on what was clicked. Entries answer on their own widget,
+        # so anything arriving on the toplevel itself came from outside.
+        if event.widget is self:
+            self.unpost()
+
+    def _fire(self, index: int) -> None:
+        if not 0 <= index < len(self._rows):
+            return
+        position = self._rows[index][0]
+        self.unpost()  # close first: some entries open a window of their own
+        self.invoke(position)
+
+    def _fire_active(self) -> None:
+        if self._active >= 0:
+            self._fire(self._active)
+
+
 class RoundSelect(tk.Canvas):
     """A rounded dropdown: the current value, a chevron, and a dark popup menu.
 
-    ttk's combobox keeps square corners and a system-coloured listbox; a
-    tk.Menu does take the theme's colours, so the control is drawn here and
-    the choices come from one.
+    ttk's combobox keeps square corners and a system-coloured listbox, so the
+    control is drawn here and the choices come from a DarkMenu.
 
     Borderless at rest like RoundField, a shade lighter than the strip, with
     the accent ring on hover.
@@ -1614,11 +1860,7 @@ class RoundSelect(tk.Canvas):
         self._ring = ring
         self._hover = False
         self._enabled = True
-        self._menu = tk.Menu(
-            self, tearoff=0, background=PANEL, foreground=FG, activebackground=SELECT,
-            activeforeground=FG, selectcolor=ACCENT, borderwidth=0,
-            activeborderwidth=0, font=(ui_font, 9),
-        )
+        self._menu = DarkMenu(self, ui_font=ui_font)
         self._fill_menu()
         variable.trace_add("write", lambda *_: self._draw())
         self.bind("<Enter>", self._entered)
@@ -1681,10 +1923,8 @@ class RoundSelect(tk.Canvas):
     def _post(self, _event=None) -> None:
         if not self._enabled:
             return
-        try:
-            self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
-        finally:
-            self._menu.grab_release()
+        self._menu.set_min_width(self.winfo_width())
+        self._menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
 
     # Stands in for a ttk.Combobox, so it answers to the options the rest of
     # the app sets on one.
@@ -1893,7 +2133,7 @@ class LogViewer(tk.Tk):
         # its final place: paint midway through building and the toolbar is
         # laid out twice, once a pixel wide and once stretched, which leaves a
         # second copy of the right-hand controls inside the search box.
-        self.after(0, self._use_dark_titlebar)
+        self.after(0, self._dress_frame)
         self.after(self.POLL_MS, self._poll)
 
     # -- chrome ---------------------------------------------------------
@@ -2016,17 +2256,26 @@ class LogViewer(tk.Tk):
             darkcolor=BG,
             tabmargins=(8, 6, 0, 0),
         )
+        # clam draws the tab's bevel from its own light grey whatever the
+        # borderwidth is, which puts a white outline round each tab, so the
+        # three bevel colours are pinned to the surface the tab sits on.
         style.configure(
             "TNotebook.Tab",
             background=BG,
             foreground=FAINT,
             padding=(16, 7),
             borderwidth=0,
+            bordercolor=BG,
+            lightcolor=BG,
+            darkcolor=BG,
             font=ui,
         )
         style.map(
             "TNotebook.Tab",
             background=[("selected", PANEL)],
+            bordercolor=[("selected", PANEL)],
+            lightcolor=[("selected", PANEL)],
+            darkcolor=[("selected", PANEL)],
             foreground=[("selected", FG), ("active", MUTED)],
         )
         for orient in ("Vertical", "Horizontal"):
@@ -2059,20 +2308,55 @@ class LogViewer(tk.Tk):
             thickness=10,
         )
 
-    def _use_dark_titlebar(self) -> None:
-        """Ask Windows for a dark title bar so the frame matches the window."""
+    def _dress_frame(self, window: tk.Misc | None = None) -> None:
+        """Colour the title bar to match the window, and take the icon off it.
+
+        Dark mode alone leaves Windows' own near-black caption, which is a
+        different black from the chrome below it, so the caption, its border
+        and its text are set to the app's own colours. The icon is Tk's
+        feather; clearing it outright gets the generic Windows placeholder
+        instead, so the caption is given an icon that is all mask and no
+        colour and draws nothing at all.
+        """
         if os.name != "nt":
             return
+        window = window or self
         try:
             import ctypes
+            from ctypes import wintypes
 
-            handle = ctypes.windll.user32.GetParent(self.winfo_id())
-            for attribute in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE, pre-20H1 value
-                value = ctypes.c_int(1)
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                    handle, attribute, ctypes.byref(value), ctypes.sizeof(value)
-                ) == 0:
+            user32 = ctypes.windll.user32
+            window.update_idletasks()
+            handle = user32.GetParent(window.winfo_id()) or window.winfo_id()
+
+            def colourref(colour: str) -> int:
+                # DWM wants 0x00BBGGRR, the reverse of an #RRGGBB string.
+                return int(colour[5:7] + colour[3:5] + colour[1:3], 16)
+
+            def attribute(which: int, value: int) -> int:
+                packed = ctypes.c_int(value)
+                return ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    handle, which, ctypes.byref(packed), ctypes.sizeof(packed)
+                )
+
+            for dark in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE, pre-20H1 value
+                if attribute(dark, 1) == 0:
                     break
+            attribute(35, colourref(BG_ALT))  # DWMWA_CAPTION_COLOR
+            attribute(34, colourref(LINE))    # DWMWA_BORDER_COLOR
+            attribute(36, colourref(FG))      # DWMWA_TEXT_COLOR
+
+            set_class = getattr(user32, "SetClassLongPtrW", user32.SetClassLongW)
+            set_class.restype = ctypes.c_void_p
+            set_class.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            for which in (-14, -34):  # GCLP_HICON, GCLP_HICONSM
+                set_class(handle, which, None)
+            blank = user32.CreateIcon(None, 16, 16, 1, 1, bytes([0xFF]) * 32, bytes(32))
+            for small_or_big in (0, 1):  # WM_SETICON: ICON_SMALL, ICON_BIG
+                user32.SendMessageW(handle, 0x0080, small_or_big, blank)
+            user32.SetWindowPos(  # NOMOVE | NOSIZE | NOZORDER | FRAMECHANGED
+                handle, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020
+            )
         except Exception:
             pass  # cosmetic only
 
@@ -2106,26 +2390,15 @@ class LogViewer(tk.Tk):
         )
         self.admin_label.pack(side="right")
 
-    def _menu(self, label: str) -> tk.Menu:
+    def _menu(self, label: str) -> DarkMenu:
         """A dark dropdown, hung off a title in the custom menu strip.
 
         Windows draws a real window menubar itself and ignores the colours Tk
         passes, which puts a white strip across the top of a dark window. The
-        strip below is ordinary widgets, so it matches the theme. Popup menus
-        are drawn by Tk and do take their colours.
+        strip below is ordinary widgets, so it matches the theme - and so are
+        the dropdowns, because Windows frames a real menu in near-white.
         """
-        menu = tk.Menu(
-            self,
-            tearoff=0,
-            background=PANEL,
-            foreground=FG,
-            activebackground=SELECT,
-            activeforeground=FG,
-            selectcolor=ACCENT,
-            borderwidth=0,
-            activeborderwidth=0,
-            font=(self.ui_font, 9),
-        )
+        menu = DarkMenu(self, ui_font=self.ui_font)
         title = tk.Label(
             self.menustrip,
             text=label,
@@ -2141,11 +2414,13 @@ class LogViewer(tk.Tk):
             for other in self._menu_titles:
                 other.configure(foreground=MUTED, background=BG_ALT)
             title.configure(foreground=FG, background=PANEL_ALT)
-            try:
-                menu.tk_popup(title.winfo_rootx(), title.winfo_rooty() + title.winfo_height())
-            finally:
-                menu.grab_release()
-                title.configure(foreground=MUTED, background=BG_ALT)
+            # The popup no longer runs its own event loop, so the title is put
+            # back when the menu closes rather than on the next line.
+            menu.tk_popup(
+                title.winfo_rootx(),
+                title.winfo_rooty() + title.winfo_height(),
+                on_close=lambda: title.configure(foreground=MUTED, background=BG_ALT),
+            )
 
         title.bind("<Button-1>", post)
         title.bind("<Enter>", lambda _e: title.configure(foreground=FG, background=PANEL_ALT))
@@ -2157,7 +2432,7 @@ class LogViewer(tk.Tk):
     def _build_toolbar(self) -> None:
         # A menu strip built from widgets, not a Windows menubar.
         self._menu_titles: list[tk.Label] = []
-        self._menus: dict[str, tk.Menu] = {}
+        self._menus: dict[str, DarkMenu] = {}
         self.menustrip = tk.Frame(self, background=BG_ALT)
         self.menustrip.pack(fill="x", side="top")
 
@@ -2366,10 +2641,7 @@ class LogViewer(tk.Tk):
             self.detail.tag_configure(f"lv-{level}", foreground=color)
 
 
-        self.menu = tk.Menu(
-            self, tearoff=0, background=PANEL, foreground=FG, activebackground=SELECT,
-            activeforeground=FG, borderwidth=0,
-        )
+        self.menu = DarkMenu(self, ui_font=self.ui_font)
         self.menu.add_command(label="Copy message", command=lambda: self._copy(raw=False))
         self.menu.add_command(label="Copy raw line", command=lambda: self._copy(raw=True))
         self.menu.add_separator()
@@ -2396,6 +2668,7 @@ class LogViewer(tk.Tk):
         win.minsize(560, 320)
         win.transient(self)
         win.protocol("WM_DELETE_WINDOW", self._close_bypass_window)
+        win.after(0, lambda: self._dress_frame(win))
 
         head = ttk.Frame(win, padding=(10, 8, 10, 6), style="Toolbar.TFrame")
         head.pack(fill="x")
@@ -3373,10 +3646,7 @@ class LogViewer(tk.Tk):
         row = self.log_tree.identify_row(event.y)
         if row and row not in self.log_tree.selection():
             self.log_tree.selection_set(row)
-        try:
-            self.menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            self.menu.grab_release()
+        self.menu.tk_popup(event.x_root, event.y_root)
 
     def _render_visible(self) -> str:
         lines = []
